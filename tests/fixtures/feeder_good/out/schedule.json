@@ -1,0 +1,42 @@
+{
+  "feeder": "FDR-1",
+  "voltage_v": 208,
+  "rating_a": 200,
+  "branches": [
+    {
+      "id": "B1",
+      "name": "lighting",
+      "load_kw": 12,
+      "current_a": 40,
+      "breaker_a": 50
+    },
+    {
+      "id": "B2",
+      "name": "receptacles",
+      "load_kw": 8,
+      "current_a": 28,
+      "breaker_a": 40
+    },
+    {
+      "id": "B3",
+      "name": "HVAC",
+      "load_kw": 18,
+      "current_a": 55,
+      "breaker_a": 70
+    },
+    {
+      "id": "B4",
+      "name": "elevator",
+      "load_kw": 10,
+      "current_a": 32,
+      "breaker_a": 40
+    },
+    {
+      "id": "B5",
+      "name": "misc",
+      "load_kw": 6,
+      "current_a": 20,
+      "breaker_a": 30
+    }
+  ]
+}

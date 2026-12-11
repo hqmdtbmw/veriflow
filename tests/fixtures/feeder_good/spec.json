@@ -1,0 +1,18 @@
+{
+  "required_outputs": [
+    "schedule.json",
+    "report.md"
+  ],
+  "json_files": [
+    "schedule.json"
+  ],
+  "text_files": [
+    "report.md"
+  ],
+  "cad_kinds": [
+    ".dxf"
+  ],
+  "schedule_json": "schedule.json",
+  "feeder_rating_a": 200,
+  "voltage_v": 208
+}
