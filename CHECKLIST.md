@@ -46,6 +46,10 @@ uv tool install harbor==0.20.0 --with websockets
 #   MODEL_PROXY_KEY=<key given to start.sh>
 
 # local proxy (google-cloud models, billed to Daniel's GCP project)
+# QUOTA: set num_retries: 0 in the proxy config (LiteLLM default fan-out
+# would multiply every harness request). Harness is hard-capped at
+# VERIFLOW_MAX_MODEL_REQUESTS=12/task; judge alias on the same key adds
+# ~1 (up to 3 regrades). See README "Model-request budget".
 gcloud auth application-default login
 export VERTEXAI_PROJECT=<gcp-project> MODEL_PROXY_KEY=$(openssl rand -hex 24)
 kit/model_proxy/start.sh &

@@ -30,6 +30,41 @@ Loop/retry/wrap-up behaviour follows `sample_submissions/minimal`
 quoted env). Dependencies pinned exactly as the sample:
 `openai==3.26.1`, `websockets==15.0.1`.
 
+## Model-request budget (≤15/task incl. judge)
+
+Why a task could exceed 20 Gemini requests before: `MAX_TURNS=300`
+(one request per turn, and nothing told the model to batch tools, so
+plan/explore/write/verify/re-open each cost turns), OpenAI SDK
+`max_retries=5` stacked invisibly on 5 harness retry waits (up to
+~36 HTTP attempts per logical turn in the worst case), 3 nudges and
+2 gate repairs. The verify gates themselves cost **zero** model
+requests (mechanical, in-container); the judge is separate — eval
+verifiers (`rubric`/`checks-judge`) call it, typically once per task,
+with up to 3 regrade passes if grading fails, and a judge alias on
+the same Gemini key spends the same quota.
+
+Now (`harness.py`, `submission.yaml`): hard cap
+`VERIFLOW_MAX_MODEL_REQUESTS=12` counting **every attempt** (first
+tries, retries, context-full and timed-out calls), SDK retries off
+(`max_retries=0`), harness retries cut to 2 waits, nudges 1, repairs
+1 (only started with ≥2 requests left: fix + final), last request
+reserved tool-free for the final summary, `parallel_tool_calls=True`
+with concurrent execution of batched calls, and a system prompt that
+requires plan-in-first-reply, batched parallel reads/writes, one
+combined bash script, and one verify pass. Each tool result reports
+requests used/12.
+
+Estimate after change: typical task 6–9 harness requests + 1 judge =
+**7–10 total**; worst case 12 harness + 1 judge = 13, or 12 + 3
+judge regrades = **15**, assuming one judge call per grading pass.
+If a verifier makes multiple judge calls per pass, no harness cap can
+guarantee the total — give the judge its own key/quota
+(`JUDGE_BASE_URL`/`JUDGE_API_KEY`) or lower
+`VERIFLOW_MAX_MODEL_REQUESTS`. A LiteLLM proxy in front must run
+`num_retries: 0`, or each counted request fans out upstream. Kit
+check's model probe and smoke/MCP tasks, and any second-model run,
+are extra beyond the per-dev-task budget.
+
 ## Local test results (2026-12-11, this machine)
 
 - `python3 validate.py` → **gate expectations met: 42/42** (synthetic

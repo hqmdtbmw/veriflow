@@ -6,4 +6,6 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   MAX_OUTPUT_TOKENS: "32000"
-  VERIFLOW_MAX_REPAIRS: "2"
+  VERIFLOW_MAX_REPAIRS: "1"
+  VERIFLOW_MAX_MODEL_REQUESTS: "12"
+  VERIFLOW_MAX_TURNS: "12"

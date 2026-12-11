@@ -21,7 +21,8 @@ os.environ.setdefault("MODEL_API_KEY", "test")
 
 import websockets
 import taskbridge
-from harness import solve, make_client, required_outputs_from
+from harness import (solve, make_client, required_outputs_from,
+                     MAX_MODEL_REQUESTS, MAX_TURNS, MAX_REPAIRS)
 
 # ------------------------------------------------------------ fake model
 class Msg:
@@ -62,8 +63,9 @@ SCRIPT = [
 ]
 
 class FakeCompletions:
-    def __init__(self): self.i = 0; self.seen_tools = []
+    def __init__(self): self.i = 0; self.seen_tools = []; self.seen_kw = []
     async def create(self, **kw):
+        self.seen_kw.append(kw)
         self.seen_tools.append([t["function"]["name"] for t in kw["tools"]])
         assert kw["model"] == "gemini-3.8-flash", kw["model"]
         msg = SCRIPT[self.i]; self.i += 1
@@ -195,6 +197,13 @@ async def main():
     assert "TODO" not in FS["report.md"] and "panel-A" in FS["report.md"]
     json.loads(FS["schedule.json"])
     assert fake.chat.completions.i == len(SCRIPT), "repair loop did not run as scripted"
+    # request-budget guards: hard cap leaves judge headroom in 15/task,
+    # parallel tool batching is requested on every call
+    assert MAX_MODEL_REQUESTS <= 12 and MAX_TURNS <= 12 and MAX_REPAIRS <= 1, \
+        (MAX_MODEL_REQUESTS, MAX_TURNS, MAX_REPAIRS)
+    assert fake.chat.completions.i <= MAX_MODEL_REQUESTS
+    assert all(kw.get("parallel_tool_calls") is True
+               for kw in fake.chat.completions.seen_kw)
     print("SMOKE TEST PASSED: protocol initiation, digest/read, BM25 lookup, "
           "MCP initialize/list/call, write deliverables, gate-fail repair, "
           "gate-pass done.")

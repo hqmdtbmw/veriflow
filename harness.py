@@ -44,10 +44,21 @@ from verify import VerifyReport, GateResult
 
 WRAP_UP_SEC = 240
 RESULT_CHARS = 20_000
-RETRY_WAITS = (5, 15, 30, 60, 120)
-MAX_NUDGES = 3
-MAX_REPAIRS = int(os.environ.get("VERIFLOW_MAX_REPAIRS", "2"))
-MAX_TURNS = int(os.environ.get("VERIFLOW_MAX_TURNS", "300"))
+# --- model-request budget (quota control) ---------------------------------
+# Every HTTP attempt counts against provider quota: first tries, harness
+# retries, context-full retries and timed-out calls alike. The hard cap
+# below therefore counts attempts, not successful turns, and the OpenAI
+# SDK's own retries are disabled in make_client() so no invisible retry
+# can spend quota outside this budget. Default 12 harness requests/task
+# leaves headroom inside a 15-request/task ceiling for the eval judge
+# (typically 1 call; up to 3 regrade passes at 1 call/pass = 15 total).
+# NOTE: a LiteLLM proxy in front of the model must also run with
+# num_retries: 0, or each counted request can fan out upstream.
+RETRY_WAITS = (30, 90)
+MAX_NUDGES = 1
+MAX_REPAIRS = int(os.environ.get("VERIFLOW_MAX_REPAIRS", "1"))
+MAX_MODEL_REQUESTS = int(os.environ.get("VERIFLOW_MAX_MODEL_REQUESTS", "12"))
+MAX_TURNS = int(os.environ.get("VERIFLOW_MAX_TURNS", str(MAX_MODEL_REQUESTS)))
 CONTEXT_FULL = re.compile(
     r"context.?(length|window)|prompt is too long|maximum prompt length"
     r"|exceed[^.]{0,40}(token|context)", re.I)
@@ -72,8 +83,10 @@ def make_client():
             "(or OPENAI_BASE_URL/OPENAI_API_KEY) are not set. In evaluation "
             "the evaluator injects them; locally start kit/model_proxy and "
             "export MODEL_PROXY_URL/MODEL_PROXY_KEY for kit check / eval.")
+    # max_retries=0: the harness owns retries so every attempt is counted
+    # against MAX_MODEL_REQUESTS; SDK retries would spend quota invisibly.
     return openai.AsyncOpenAI(base_url=base, api_key=key,
-                              max_retries=5, timeout=1800)
+                              max_retries=0, timeout=1800)
 
 
 def effort() -> str:
@@ -87,10 +100,15 @@ SYSTEM = """You are VeriFlow, an expert engineer completing a task in a Linux co
 
 Method — follow it in order:
 1. DIGEST: read the task and the inventoried files below before acting. Use lookup_task to retrieve exact source paragraphs instead of guessing values, codes, or dimensions.
-2. PLAN: state a short plan with the deliverable files, formats, governing codes/standards, and the calculations you will run.
+2. PLAN: state a short plan with the deliverable files, formats, governing codes/standards, and the calculations you will run — in the same reply as your first tool calls, never as a separate turn.
 3. BUILD: compute with code, not by hand. Write each deliverable exactly where and in the format the task asks. Use MCP tools when the task provides them (documents, spreadsheets, email, CAD) — they are the task's own applications.
-4. VERIFY: call verify_deliverables, re-open every deliverable, and fix every gate failure. Check units, totals, references to input drawings, and that no placeholder text remains.
+4. VERIFY: call verify_deliverables once after writing, and fix every gate failure in one batched repair turn. Check units, totals, references to input drawings, and that no placeholder text remains. Do not re-open deliverables one by one; one combined bash check (ls + head/tail of each) is enough.
 5. DONE: only then reply without calling a tool: a short summary of each deliverable, where it is, and the key results.
+
+REQUEST BUDGET — hard limit, plan around it: you have at most {budget} model requests for this task, retries included, and the last one is reserved for your final summary. Every reply you send costs one request no matter how many tool calls it carries, so BATCH aggressively:
+- Emit every independent tool call in ONE reply: parallel lookup_task/read_file/MCP reads together; all write_file deliverables together; never one file or one lookup per turn.
+- Prefer ONE bash call running a single script that computes, writes outputs and prints checks, over many small commands; chain shell steps with && and print everything you need in that one output.
+- Only split turns when a later step truly depends on an earlier result. A good task shape is: explore (1) → build/write (1-2) → verify (1) → repair if needed (1) → final summary (1).
 
 Never invent a source value. If a needed input is missing, say so in the deliverable and state the assumption you used."""
 
@@ -303,6 +321,7 @@ class VeriFlowAgent:
         self.index = None
         self.ledger = []       # evidence: tool, ok, detail, t
         self.repairs = 0
+        self.model_requests = 0  # every HTTP attempt, retries included
         self.started = time.monotonic()
 
     def _client(self):
@@ -399,9 +418,11 @@ class VeriFlowAgent:
         return out
 
     async def _model_call(self, messages, wrap_up):
+        self.model_requests += 1  # count the attempt before it is sent
         return await self._client().chat.completions.create(
             model=model_name(), messages=messages, tools=self.tools,
             tool_choice="none" if wrap_up else "auto",
+            parallel_tool_calls=True,  # batch independent tools per request
             reasoning_effort=effort(),
             max_completion_tokens=int(os.environ.get("MAX_OUTPUT_TOKENS", "32000")))
 
@@ -413,19 +434,24 @@ class VeriFlowAgent:
         await s.log(f"veriflow digest: {self.digest.summary} "
                     f"bm25 paragraphs={self.index.n_docs} mcp_tools={len(self.mcp)}")
         messages = [
-            {"role": "system", "content": SYSTEM.format(workdir=s.workdir) + mcp_note},
+            {"role": "system", "content": SYSTEM.format(
+                workdir=s.workdir, budget=MAX_MODEL_REQUESTS) + mcp_note},
             {"role": "user", "content": s.instruction + "\n\n" +
              digest_prompt(self.digest, s.instruction, self.index)},
         ]
         nudges, head, waits, turns = 0, "", iter(RETRY_WAITS), 0
-        while turns < MAX_TURNS:
+        while turns < MAX_TURNS and self.model_requests < MAX_MODEL_REQUESTS:
             turns += 1
             left = s.time_left()
-            wrap_up = left is not None and left < WRAP_UP_SEC
-            if wrap_up and messages[-1].get("content") != \
-                    "Time is almost up. Stop and reply with your summary.":
+            # Last budgeted request is reserved for the final summary.
+            budget_last = self.model_requests >= MAX_MODEL_REQUESTS - 1
+            wrap_up = budget_last or (left is not None and left < WRAP_UP_SEC)
+            if wrap_up and messages[-1].get("role") != "tool" and \
+                    "Stop and reply with your summary" not in \
+                    str(messages[-1].get("content", "")):
                 messages.append({"role": "user", "content":
-                                 "Time is almost up. Stop and reply with your summary."})
+                                 "Time/request budget is almost up. "
+                                 "Stop and reply with your summary."})
             try:
                 reply = await asyncio.wait_for(
                     self._model_call(messages, wrap_up),
@@ -434,6 +460,10 @@ class VeriFlowAgent:
                 continue
             except Exception as exc:  # openai.APIError and friends
                 status = getattr(exc, "status_code", None)
+                if self.model_requests >= MAX_MODEL_REQUESTS:
+                    await s.log("veriflow request budget exhausted after "
+                                f"failed call ({str(exc)[:200]}); finishing")
+                    break
                 if status == 400 and CONTEXT_FULL.search(str(exc)):
                     if self._shorten(messages):
                         continue
@@ -461,7 +491,9 @@ class VeriFlowAgent:
                 if hasattr(message, "model_dump") else dict(message)
             tool_calls = turn.get("tool_calls") or []
             if wrap_up or not tool_calls:
-                if not wrap_up and (not message.content or cut) and nudges < MAX_NUDGES:
+                if not wrap_up and (not message.content or cut) \
+                        and nudges < MAX_NUDGES \
+                        and self.model_requests <= MAX_MODEL_REQUESTS - 2:
                     nudges, head = nudges + 1, text
                     if message.content:
                         messages.append(turn)
@@ -469,7 +501,11 @@ class VeriFlowAgent:
                                      "Continue the task, and finish with your summary."})
                     continue
                 # ---- pre-done gates: repair loop, bounded ----
-                if not wrap_up and self.repairs < MAX_REPAIRS:
+                # Gates themselves cost no model requests. A repair needs
+                # 2 requests left (one tool turn to fix, one final), so
+                # only start it when the budget can pay for both.
+                if not wrap_up and self.repairs < MAX_REPAIRS \
+                        and self.model_requests <= MAX_MODEL_REQUESTS - 2:
                     report = await remote_verify(s, s.instruction)
                     await s.log("veriflow gates: " + report.summary().replace("\n", " | "))
                     self.ledger.append({"tool": "pre_done_gates",
@@ -486,7 +522,8 @@ class VeriFlowAgent:
                 return s.final_message or text or "Task finished."
             nudges, head = 0, ""
             messages.append(turn)
-            for call in tool_calls:
+
+            async def _run_one(call):
                 fn = call["function"]
                 try:
                     args = json.loads(fn.get("arguments") or "{}")
@@ -495,16 +532,30 @@ class VeriFlowAgent:
                     fn["arguments"] = json.dumps(args, allow_nan=False)
                 except (TypeError, ValueError) as exc:
                     fn["arguments"] = "{}"
-                    content = f"error: arguments are not a JSON object ({exc}); send again"
-                else:
-                    await s.log(f"{fn['name']} {fn['arguments'][:200]}")
-                    content = await self.run_tool(fn["name"], args)
+                    return (f"error: arguments are not a JSON object "
+                            f"({exc}); send again")
+                await s.log(f"{fn['name']} {fn['arguments'][:200]}")
+                return await self.run_tool(fn["name"], args)
+
+            # Batched calls are independent by instruction; run them
+            # concurrently (Session supports concurrent requests) and
+            # keep results in call order.
+            contents = await asyncio.gather(
+                *(_run_one(call) for call in tool_calls))
+            for call, content in zip(tool_calls, contents):
                 messages.append({"role": "tool", "tool_call_id": call["id"],
                                  "content": content})
             left = s.time_left()
-            if left is not None and messages:
-                messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
-        return s.final_message or "Stopped at VeriFlow turn budget."
+            note = (f"\n[model requests used {self.model_requests}/"
+                    f"{MAX_MODEL_REQUESTS}; last is reserved for the "
+                    f"final summary — batch all remaining tool calls]")
+            if left is not None:
+                note += f" [{int(left // 60)} minutes left]"
+            if messages:
+                messages[-1]["content"] += note
+        await s.log(f"veriflow model requests used: {self.model_requests}/"
+                    f"{MAX_MODEL_REQUESTS}")
+        return s.final_message or "Stopped at VeriFlow request budget."
 
     @staticmethod
     def _shorten(messages) -> bool:
